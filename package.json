@@ -3,13 +3,10 @@
   "version": "1.0.0",
   "description": "S3 Proxy to Kvault API",
   "main": "src/index.js",
-  "type": "module",
   "scripts": {
-    "deploy": "wrangler deploy",
-    "test": "node --test bridge.test.mjs worker-runtime.test.mjs"
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
-    "wrangler": "^3.0.0",
-    "miniflare": "3.20250718.3"
+    "wrangler": "^3.0.0"
   }
 }

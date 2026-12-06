@@ -1,17 +1,8 @@
 name = "s3-to-kvault-proxy"
 main = "src/index.js"
-compatibility_date = "2024-09-23"
-compatibility_flags = ["nodejs_compat"]
+compatibility_date = "2023-10-30"
 
 # 不要在 GitHub 公开代码中写入真实的 Token！
 [vars]
 # 你的图库 API 根地址 (不要以斜杠结尾)
 KVAULT_API_ENDPOINT = "https://file.jiahaolikeyou.de5.net"
-
-[[durable_objects.bindings]]
-name = "BRIDGE_STATE"
-class_name = "BridgeState"
-
-[[migrations]]
-tag = "bridge-state-v1"
-new_sqlite_classes = ["BridgeState"]
