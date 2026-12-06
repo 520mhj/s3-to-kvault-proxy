@@ -1,99 +1,102 @@
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const method = request.method;
-
-    // 定义全局 CORS 头，让所有的博客网页端都能顺利连接
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': '*', // 允许接收 S3 各种自定义的 Authorization 头
-      'Access-Control-Expose-Headers': 'ETag, Location'
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': '*',
     };
 
-    // 1. 处理 CORS 跨域预检请求 (OPTIONS) - 极其重要！
-    if (method === 'OPTIONS') {
-      return new Response(null, {
-        status: 200,
-        headers: corsHeaders
-      });
-    }
+    try {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 200, headers: corsHeaders });
+      }
 
-    // 2. 处理 S3 的 Bucket 探测请求
-    if (method === 'GET' || method === 'HEAD') {
-      const xml = `<?xml version="1.0" encoding="UTF-8"?><LocationConstraint>us-east-1</LocationConstraint>`;
-      return new Response(xml, {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/xml',
-          ...corsHeaders
-        }
-      });
-    }
-
-    // 3. 拦截核心的上传请求 (S3 客户端通常用 PUT，部分插件可能用 POST)
-    if (method === 'PUT' || method === 'POST') {
-      try {
-        // 过滤掉分块上传的初始化请求 (大部分小图上传不会触发这个)
-        if (url.searchParams.has('uploads')) {
-            const xml = `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>proxy</Bucket><Key>key</Key><UploadId>123</UploadId></InitiateMultipartUploadResult>`;
-            return new Response(xml, { status: 200, headers: { 'Content-Type': 'application/xml', ...corsHeaders } });
+      if (request.method === 'POST') {
+        if (!env.KVAULT_API_ENDPOINT || !env.KVAULT_TOKEN) {
+          return new Response(JSON.stringify({
+            code: 500,
+            message: 'Worker 缺少环境变量 KVAULT_API_ENDPOINT 或 KVAULT_TOKEN',
+            currentTimeMillis: Date.now(),
+          }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
         }
 
-        const pathParts = url.pathname.split('/');
-        const fileName = pathParts[pathParts.length - 1] || `upload_${Date.now()}.png`;
-        
-        // 使用 arrayBuffer 更稳定地接收 S3 的二进制流
-        const fileBuffer = await request.arrayBuffer();
-        
-        // 某些客户端会先传一个 0 字节的空文件来测试权限，直接放行
-        if (fileBuffer.byteLength === 0) {
-             return new Response(null, { status: 200, headers: corsHeaders });
+        // 1. 解析前端发来的 multipart/form-data，只提取真正的文件对象
+        const reqFormData = await request.formData();
+        let file = reqFormData.get('file');
+        if (!(file instanceof File)) {
+          for (const value of reqFormData.values()) {
+            if (value instanceof File) {
+              file = value;
+              break;
+            }
+          }
         }
 
-        const fileBlob = new Blob([fileBuffer]);
+        if (!(file instanceof File)) {
+          return new Response(JSON.stringify({
+            code: 500,
+            message: '未在请求中找到上传的文件字段',
+            currentTimeMillis: Date.now(),
+          }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+        }
 
-        // 4. 构建 FormData 并转发给你的图库
-        const formData = new FormData();
-        formData.append('file', fileBlob, fileName);
+        // 2. 还原真实文件名（避免变成 blob 或 upload）
+        const fallbackName = reqFormData.get('originalName') || reqFormData.get('filename') || `upload_${Date.now()}.png`;
+        const fileName = (file.name && file.name !== 'blob') ? file.name : String(fallbackName);
 
-        const kvaultResponse = await fetch(`${env.KVAULT_API_ENDPOINT}/api/v1/upload`, {
+        // 3. 重新构造纯净表单发给 Kvault
+        const uploadForm = new FormData();
+        uploadForm.append('file', file, fileName);
+
+        const endpoint = env.KVAULT_API_ENDPOINT.replace(/\/$/, '');
+        const kvaultResponse = await fetch(`${endpoint}/api/v1/upload`, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${env.KVAULT_TOKEN}`
+            'Authorization': `Bearer ${env.KVAULT_TOKEN}`,
           },
-          body: formData
+          body: uploadForm,
         });
 
         const result = await kvaultResponse.json();
 
-        // 5. 判断返回并返回标准 S3 格式
-        if (kvaultResponse.ok && result.success) {
-          return new Response(null, {
+        // 4. 按 POETIZE 前端期望的格式返回 JSON
+        if (kvaultResponse.ok && result.success && result.links?.download) {
+          return new Response(JSON.stringify({
+            code: 200,
+            data: result.links.download,
+            currentTimeMillis: Date.now(),
+          }), {
             status: 200,
-            headers: {
-              'ETag': `"${crypto.randomUUID()}"`, // S3 上传成功的标志
-              'Location': result.links.download,  // 你的图库真实下载链接
-              ...corsHeaders
-            }
-          });
-        } else {
-          // 伪装成 S3 的 XML 错误格式
-          const errorXml = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>UploadFailed</Code><Message>${JSON.stringify(result)}</Message></Error>`;
-          return new Response(errorXml, { 
-            status: 500, 
-            headers: { 'Content-Type': 'application/xml', ...corsHeaders } 
+            headers: { 'Content-Type': 'application/json', ...corsHeaders },
           });
         }
-      } catch (err) {
-        const errorXml = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>${err.message}</Message></Error>`;
-        return new Response(errorXml, { 
-          status: 500, 
-          headers: { 'Content-Type': 'application/xml', ...corsHeaders } 
+
+        return new Response(JSON.stringify({
+          code: 500,
+          message: '图库上传失败: ' + JSON.stringify(result),
+          currentTimeMillis: Date.now(),
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders },
         });
       }
-    }
 
-    return new Response('S3 Proxy is Active', { status: 404, headers: corsHeaders });
-  }
+      return new Response('POETIZE to Kvault Proxy is Running', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain', ...corsHeaders },
+      });
+    } catch (error) {
+      return new Response(JSON.stringify({
+        code: 500,
+        message: 'Worker 异常: ' + error.message,
+        currentTimeMillis: Date.now(),
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      });
+    }
+  },
 };
+
+// 保留空类导出，避免未做 DO 删除迁移时触发 Cloudflare code 10064 报错
+export class BridgeState {}
