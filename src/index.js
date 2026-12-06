@@ -1,6 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import legacyS3 from './legacy-s3.js';
+import { bridgeState } from './state.js';
+export { BridgeState } from './state.js';
 
 const MiB = 1024 * 1024;
 const MAX_FILE = 16 * MiB;
@@ -35,23 +37,31 @@ function keyCheck(key) {
   return key;
 }
 
+const BRIDGE_ACCESS_KEY = 'kvault-bridge';
+function bridgeSecret(token) {
+  return createHmac('sha256', token).update('s3-to-kvault-proxy/kodo-signing/v1').digest('hex');
+}
+
 function verify(env, token, key) {
-  if (!env.QINIU_ACCESS_KEY || !env.QINIU_SECRET_KEY || !env.QINIU_BUCKET || !env.BRIDGE_STATE || !env.KVAULT_TOKEN || !env.KVAULT_API_ENDPOINT) fail(503, 'bridge_configuration_missing');
+  if (!env.BRIDGE_STATE || !env.KVAULT_TOKEN || !env.KVAULT_API_ENDPOINT) fail(503, 'bridge_configuration_missing');
   const pieces = typeof token === 'string' && token.length < 8192 ? token.split(':') : [];
-  if (pieces.length !== 3 || pieces[0] !== env.QINIU_ACCESS_KEY) fail(401, 'invalid_upload_token');
+  if (pieces.length !== 3 || pieces[0] !== BRIDGE_ACCESS_KEY) fail(401, 'invalid_upload_token');
   let policy;
   try {
-    const signature = createHmac('sha1', env.QINIU_SECRET_KEY).update(pieces[2]).digest();
+    const signature = createHmac('sha1', bridgeSecret(env.KVAULT_TOKEN)).update(pieces[2]).digest();
     if (!safeEqual(signature, fromBase64(pieces[1]))) fail(401, 'invalid_upload_token');
     policy = JSON.parse(decoder.decode(fromBase64(pieces[2])));
     if (!Number.isSafeInteger(policy.deadline) || policy.deadline <= time()) fail(401, 'expired_upload_token');
   } catch (e) { if (e instanceof Failure) throw e; fail(401, 'invalid_upload_token'); }
-  if (policy.scope !== env.QINIU_BUCKET && (!key || policy.scope !== `${env.QINIU_BUCKET}:${key}`)) fail(403, 'scope_mismatch');
+  const scope = typeof policy.scope === 'string' ? policy.scope : '';
+  const separator = scope.indexOf(':');
+  const bucket = separator < 0 ? scope : scope.slice(0, separator);
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(bucket) || (separator >= 0 && scope.slice(separator + 1) !== key)) fail(403, 'scope_mismatch');
   // Fail closed for upload policies the bridge does not implement.
   if (Object.keys(policy).some(k => !['scope', 'deadline', 'insertOnly', 'fsizeLimit', 'fsizeMin'].includes(k)) ||
       (policy.insertOnly != null && ![0, 1].includes(policy.insertOnly)) ||
       ['fsizeLimit', 'fsizeMin'].some(k => policy[k] != null && (!Number.isSafeInteger(policy[k]) || policy[k] < 0))) fail(400, 'unsupported_upload_policy');
-  return policy;
+  return { ...policy, bucket };
 }
 
 async function readBody(request, limit) {
@@ -113,12 +123,11 @@ async function persist(env, key, bytes, type, policy) {
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') fail(503, 'invalid_kvault_endpoint');
   const form = new FormData();
   form.set('file', new Blob([bytes], { type: mime }), key.split('/').at(-1));
-  if (env.KVAULT_STORAGE) form.set('storage', env.KVAULT_STORAGE);
   let res;
   try {
     res = await fetch(new URL('/api/v1/upload', endpoint), {
       method: 'POST', body: form, redirect: 'manual', signal: AbortSignal.timeout(25000),
-      headers: { Authorization: `Bearer ${env.KVAULT_TOKEN}`, Accept: 'application/json', 'Idempotency-Key': hash('sha256', `${env.QINIU_BUCKET}\0${key}\0${id}`) },
+      headers: { Authorization: `Bearer ${env.KVAULT_TOKEN}`, Accept: 'application/json', 'Idempotency-Key': hash('sha256', `${policy.bucket}\0${key}\0${id}`) },
     });
   } catch { fail(502, 'kvault_connection_failed'); }
   const body = await res.json().catch(() => null);
@@ -176,18 +185,18 @@ async function multipart(request, env, match) {
   keyCheck(key);
   const token = request.headers.get('Authorization')?.match(/^UpToken\s+(\S+)$/i)?.[1];
   const policy = verify(env, token, key);
-  if (bucket !== env.QINIU_BUCKET) fail(403, 'bucket_mismatch');
+  if (bucket !== policy.bucket) fail(403, 'bucket_mismatch');
   const state = env.BRIDGE_STATE;
   if (!id) {
     if (request.method !== 'POST') fail(405, 'method_not_allowed');
     const uploadId = crypto.randomUUID();
     const expireAt = Math.min(policy.deadline, time() + SESSION_SECONDS);
-    await state.put(`uploads/${uploadId}/session`, JSON.stringify({ key, expireAt }));
+    await state.put(`uploads/${uploadId}/session`, JSON.stringify({ bucket, key, expireAt }));
     return json({ uploadId, expireAt });
   }
   const prefix = `uploads/${id}/`;
   const session = await storedJson(env, `${prefix}session`);
-  if (!session || session.expireAt <= time() || session.key !== key) fail(404, 'upload_not_found');
+  if (!session || session.expireAt <= time() || session.key !== key || session.bucket !== bucket) fail(404, 'upload_not_found');
   if (request.method === 'POST' && !part) {
     const previous = await storedJson(env, `${prefix}done`);
     if (previous) return accepted(previous);
@@ -244,7 +253,8 @@ export default {
   async fetch(request, env) {
     try {
       const url = new URL(request.url);
-      if (request.method === 'GET' && url.pathname === '/_bridge/health') return json({ service: 'kodo-to-kvault', configured: Boolean(env.BRIDGE_STATE && env.KVAULT_TOKEN && env.KVAULT_API_ENDPOINT && env.QINIU_ACCESS_KEY && env.QINIU_SECRET_KEY && env.QINIU_BUCKET) });
+      if (request.method === 'GET' && url.pathname === '/_bridge/health') return json({ service: 'kodo-to-kvault', configured: Boolean(env.BRIDGE_STATE && env.KVAULT_TOKEN && env.KVAULT_API_ENDPOINT) });
+      if (env.BRIDGE_STATE?.idFromName) env = { ...env, BRIDGE_STATE: bridgeState(env.BRIDGE_STATE) };
       const isWrite = ['POST', 'PUT', 'DELETE'].includes(request.method);
       const mp = url.pathname.match(route);
       if (mp && isWrite) return await multipart(request, env, mp);

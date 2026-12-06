@@ -4,6 +4,7 @@ import { createHmac, createHash } from 'node:crypto';
 import worker from './src/index.js';
 
 const bridge = 'https://bridge.example';
+const derived = createHmac('sha256', 'vault-secret').update('s3-to-kvault-proxy/kodo-signing/v1').digest('hex');
 const download = 'https://vault.example/file/image-id';
 const key = 'blog/测试.png';
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF1kAAAAASUVORK5CYII=', 'base64');
@@ -24,11 +25,11 @@ class MemoryBucket {
   async get(k) { const v = this.map.get(k); return v && { json: async () => JSON.parse(v), arrayBuffer: async () => Uint8Array.from(v).buffer }; }
   async delete(k) { for (const x of Array.isArray(k) ? k : [k]) this.map.delete(x); }
 }
-function env() { return { QINIU_BUCKET: 'blog', QINIU_ACCESS_KEY: 'bridge-ak', QINIU_SECRET_KEY: 'bridge-sk', KVAULT_API_ENDPOINT: 'https://vault.example', KVAULT_TOKEN: 'vault-secret', BRIDGE_STATE: new MemoryBucket() }; }
-function token(policy = {}, secret = 'bridge-sk', padded = false) {
+function env() { return { KVAULT_API_ENDPOINT: 'https://vault.example', KVAULT_TOKEN: 'vault-secret', BRIDGE_STATE: new MemoryBucket() }; }
+function token(policy = {}, secret = derived, padded = false) {
   const encode = b => padded ? b.toString('base64').replaceAll('+', '-').replaceAll('/', '_') : b.toString('base64url');
   const message = encode(Buffer.from(JSON.stringify({ scope: `blog:${key}`, deadline: Math.floor(Date.now() / 1000) + 3600, ...policy })));
-  return `bridge-ak:${encode(createHmac('sha1', secret).update(message).digest())}:${message}`;
+  return `kvault-bridge:${encode(createHmac('sha1', secret).update(message).digest())}:${message}`;
 }
 function call(e, url, init) { return worker.fetch(new Request(bridge + url, init), e); }
 function form(e, tok = token(), ext = {}) {
@@ -53,7 +54,7 @@ function success(t, check = () => {}) {
 test('Kodo form forwards only the image, returns SDK headers, makes blog URL readable', async t => {
   const e = env(); const fetch = success(t, async file => assert.deepEqual(Buffer.from(await file.arrayBuffer()), image));
   assert.equal((await call(e, '/blog/%E6%B5%8B%E8%AF%95.png')).status, 404);
-  const r = await form(e, token({}, 'bridge-sk', true));
+  const r = await form(e, token({}, derived, true));
   assert.equal(r.status, 200); assert.ok(r.headers.get('x-reqid'));
   assert.deepEqual(await r.json(), { key, hash: expectedHash(image) });
   const redir = await call({ ...e }, '/blog/%E6%B5%8B%E8%AF%95.png', { method: 'HEAD' });

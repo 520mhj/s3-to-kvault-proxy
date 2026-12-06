@@ -8,7 +8,10 @@ compatibility_flags = ["nodejs_compat"]
 # 你的图库 API 根地址 (不要以斜杠结尾)
 KVAULT_API_ENDPOINT = "https://file.jiahaolikeyou.de5.net"
 
-# Set the actual private R2 bucket name before deploying.
-[[r2_buckets]]
-binding = "BRIDGE_STATE"
-bucket_name = "kvault-kodo-bridge-state"
+[[durable_objects.bindings]]
+name = "BRIDGE_STATE"
+class_name = "BridgeState"
+
+[[migrations]]
+tag = "bridge-state-v1"
+new_sqlite_classes = ["BridgeState"]

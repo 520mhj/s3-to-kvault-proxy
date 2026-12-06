@@ -7,20 +7,20 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, Response } from 'miniflare';
 
-test('workerd accepts V2 upload, and local R2 mapping survives restart', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kvault-r2-test-'));
+test('workerd accepts V2 upload, and Durable Object mapping survives restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kvault-do-test-'));
   const key = 'blog/test.png';
   const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF1kAAAAASUVORK5CYII=', 'base64');
   const policy = Buffer.from(JSON.stringify({ scope: `blog:${key}`, deadline: Math.floor(Date.now() / 1000) + 1000 })).toString('base64url');
-  const auth = `UpToken ak:${createHmac('sha1', 'sk-only-for-test').update(policy).digest('base64url')}:${policy}`;
+  const auth = `UpToken kvault-bridge:${createHmac('sha1', createHmac('sha256', 'test-vault-token').update('s3-to-kvault-proxy/kodo-signing/v1').digest('hex')).update(policy).digest('base64url')}:${policy}`;
   const path = 'https://bridge.example/buckets/blog/objects/' + Buffer.from(key).toString('base64url') + '/uploads';
   let uploads = 0;
   const opts = {
     modules: true, modulesRules: [{ type: 'ESModule', include: ['**/*.js'] }],
     scriptPath: fileURLToPath(new URL('./src/index.js', import.meta.url)),
     compatibilityDate: '2024-09-23', compatibilityFlags: ['nodejs_compat'],
-    r2Buckets: { BRIDGE_STATE: 'bridge' }, r2Persist: dir,
-    bindings: { KVAULT_TOKEN: 'test-vault-token', KVAULT_API_ENDPOINT: 'https://vault.example', QINIU_ACCESS_KEY: 'ak', QINIU_SECRET_KEY: 'sk-only-for-test', QINIU_BUCKET: 'blog' },
+    durableObjects: { BRIDGE_STATE: { className: 'BridgeState', useSQLite: true } }, durableObjectsPersist: dir,
+    bindings: { KVAULT_TOKEN: 'test-vault-token', KVAULT_API_ENDPOINT: 'https://vault.example' },
     outboundService: async req => {
       assert.equal(req.method, 'POST'); assert.equal(req.url, 'https://vault.example/api/v1/upload');
       assert.equal(req.headers.get('Authorization'), 'Bearer test-vault-token');
