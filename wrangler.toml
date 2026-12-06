@@ -6,3 +6,11 @@ compatibility_date = "2023-10-30"
 [vars]
 # 你的图库 API 根地址 (不要以斜杠结尾)
 KVAULT_API_ENDPOINT = "https://file.jiahaolikeyou.de5.net"
+
+[[migrations]]
+tag = "bridge-state-v1"
+new_sqlite_classes = ["BridgeState"]
+
+[[migrations]]
+tag = "v2-delete-bridge-state"
+deleted_classes = ["BridgeState"]
