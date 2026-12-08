@@ -61,9 +61,37 @@ export default {
 
         // 4. 按 POETIZE 前端期望的格式返回 JSON
         if (kvaultResponse.ok && result.success && result.links?.download) {
+          const downloadUrl = result.links.download;
+          const savedFilename = downloadUrl.split('/').pop() || fileName;
+
+          if (env.SYNC_SECRET) {
+            try {
+              await fetch('https://sursen.top/api/internal/kvault-sync', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Sync-Secret': env.SYNC_SECRET,
+                },
+                body: JSON.stringify({
+                  userId: 1,
+                  type: String(reqFormData.get('type') || 'articlePicture'),
+                  storeType: 'local_public',
+                  path: downloadUrl,
+                  size: file.size || 0,
+                  mimeType: file.type || 'application/octet-stream',
+                  originalName: fileName,
+                  filename: savedFilename,
+                  fileAcl: String(reqFormData.get('acl') || 'public-read'),
+                }),
+              });
+            } catch (_) {
+              // 写库失败不阻断图片链接返回
+            }
+          }
+
           return new Response(JSON.stringify({
             code: 200,
-            data: result.links.download,
+            data: downloadUrl,
             currentTimeMillis: Date.now(),
           }), {
             status: 200,
